@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <title>Пыльная индукционная плитка</title>
+  <style>
+    body {
+      margin: 0;
+      background: #111;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      height: 100vh;
+      color: white;
+      font-family: sans-serif;
+    }
+    canvas {
+      background: #222;
+      border-radius: 20px;
+      box-shadow: 0 0 40px rgba(0,0,0,0.8);
+    }
+    #mp-panel {
+      position: fixed;
+      top: 10px;
+      right: 10px;
+      background: rgba(0,0,0,0.85);
+      padding: 12px 16px;
+      border-radius: 10px;
+      font-size: 13px;
+      max-width: 260px;
+      z-index: 10;
+    }
+    #mp-panel .status {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+    #mp-panel .dot {
+      width: 8px; height: 8px;
+      border-radius: 50%;
+      background: #f44;
+      flex-shrink: 0;
+    }
+    #mp-panel .dot.on { background: #4f4; }
+    #mp-panel .link {
+      background: rgba(255,255,255,0.1);
+      padding: 6px 8px;
+      border-radius: 6px;
+      word-break: break-all;
+      font-size: 11px;
+      cursor: pointer;
+      user-select: all;
+    }
+    #mp-panel .link:hover { background: rgba(255,255,255,0.2); }
+    #mp-panel .hint { font-size: 11px; opacity: 0.5; margin-top: 6px; }
+  </style>
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+</head>
+<body>
+<canvas id="game" width="500" height="500"></canvas>
+
+<div id="mp-panel">
+  <div class="status">
+    <div class="dot" id="mp-dot"></div>
+    <span id="mp-status">Подключение...</span>
+  </div>
+  <div class="link" id="mp-link" onclick="copyLink()" title="Нажми чтобы скопировать"></div>
+  <div class="hint" id="mp-hint"></div>
+</div>
+
+<script>
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+const W = canvas.width;
+const H = canvas.height;
+
+let dust = new Float32Array(W * H);
+let mouseDown = false;
+let mouseX = 0;
+let mouseY = 0;
+
+canvas.addEventListener("mousedown", () => mouseDown = true);
+canvas.addEventListener("mouseup", () => mouseDown = false);
+canvas.addEventListener("mouseleave", () => mouseDown = false);
+canvas.addEventListener("mousemove", e => {
+  const rect = canvas.getBoundingClientRect();
+  mouseX = Math.floor((e.clientX - rect.left));
+  mouseY = Math.floor((e.clientY - rect.top));
+});
+
+// Touch support for mobile
+canvas.addEventListener("touchstart", e => { e.preventDefault(); mouseDown = true; }, { passive: false });
+canvas.addEventListener("touchend", () => mouseDown = false);
+canvas.addEventListener("touchmove", e => {
+  e.preventDefault();
+  const rect = canvas.getBoundingClientRect();
+  const touch = e.touches[0];
+  mouseX = Math.floor(touch.clientX - rect.left);
+  mouseY = Math.floor(touch.clientY - rect.top);
+}, { passive: false });
+
+function addDust() {
+  for (let i = 0; i < dust.length; i++) {
+    dust[i] = Math.min(dust[i] + 0.0002, 1);
+  }
+}
+
+setInterval(addDust, 10);
+
+function cleanDust(x, y) {
+  const radius = 15;
+  for (let dy = -radius; dy <= radius; dy++) {
+    for (let dx = -radius; dx <= radius; dx++) {
+      const nx = x + dx;
+      const ny = y + dy;
+      if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+        const dist = Math.sqrt(dx*dx + dy*dy);
+        if (dist < radius) {
+          dust[ny * W + nx] *= 0.2;
+        }
+      }
+    }
+  }
+}
+
+const stoveImg = new Image();
+stoveImg.src = "stove.png"; // положи картинку рядом с html
+
+function drawStove() {
+  ctx.drawImage(stoveImg, 0, 0, W, H);
+}
+
+function render() {
+  if (!stoveImg.complete) {
+    requestAnimationFrame(render);
+    return;
+  }
+
+  if (mouseDown) {
+    cleanDust(mouseX, mouseY);
+    broadcastClean(mouseX, mouseY);
+  }
+
+  ctx.clearRect(0, 0, W, H);
+  drawStove();
+
+  // область конфорки (под размер картинки)
+
+  // создаём отдельный слой для пыли
+  const dustCanvas = document.createElement("canvas");
+  dustCanvas.width = W;
+  dustCanvas.height = H;
+  const dustCtx = dustCanvas.getContext("2d");
+
+  const img = dustCtx.createImageData(W, H);
+
+  for (let i = 0; i < dust.length; i++) {
+    const d = dust[i];
+    img.data[i*4+0] = 180;
+    img.data[i*4+1] = 180;
+    img.data[i*4+2] = 180;
+    img.data[i*4+3] = d * 255;
+  }
+
+  dustCtx.putImageData(img, 0, 0);
+
+
+  // рисуем пыль ПОВЕРХ картинки
+  ctx.drawImage(dustCanvas, 0, 0);
+  ctx.restore();
+
+  requestAnimationFrame(render);
+}
+
+// === Мультиплеер через PeerJS (P2P, бесплатно) ===
+const ROOM_PREFIX = 'dusty-stove-';
+let connections = [];
+let isHost = false;
+let lastBroadcast = 0;
+
+function broadcastClean(x, y) {
+  const now = Date.now();
+  if (now - lastBroadcast < 30) return; // throttle
+  lastBroadcast = now;
+  const msg = { t: 'c', x, y };
+  connections.forEach(c => { if (c.open) c.send(msg); });
+}
+
+function setupConn(conn) {
+  conn.on('open', () => {
+    connections.push(conn);
+    updateMpStatus(`Онлайн: ${connections.length + 1} чел.`, true);
+  });
+  conn.on('data', data => {
+    if (data.t === 'c') {
+      cleanDust(data.x, data.y);
+      // хост пересылает другим
+      if (isHost) {
+        connections.forEach(c => { if (c !== conn && c.open) c.send(data); });
+      }
+    }
+  });
+  conn.on('close', () => {
+    connections = connections.filter(c => c !== conn);
+    const n = connections.length;
+    updateMpStatus(n > 0 ? `Онлайн: ${n + 1} чел.` : (isHost ? 'Ждём друга...' : 'Отключён'), n > 0);
+  });
+}
+
+function updateMpStatus(text, connected) {
+  document.getElementById('mp-status').textContent = text;
+  document.getElementById('mp-dot').className = 'dot' + (connected ? ' on' : '');
+}
+
+function updateMpLink() {
+  const link = location.href;
+  document.getElementById('mp-link').textContent = link;
+  document.getElementById('mp-hint').textContent = 'Нажми на ссылку → скопируй → отправь другу';
+}
+
+function copyLink() {
+  navigator.clipboard.writeText(location.href).then(() => {
+    document.getElementById('mp-hint').textContent = '✓ Скопировано!';
+    setTimeout(() => {
+      document.getElementById('mp-hint').textContent = 'Нажми на ссылку → скопируй → отправь другу';
+    }, 2000);
+  });
+}
+
+function initMultiplayer() {
+  const hash = location.hash.slice(1);
+  isHost = !hash;
+
+  const peerId = isHost ? ROOM_PREFIX + Math.random().toString(36).substr(2, 6) : undefined;
+  const peer = new Peer(peerId);
+
+  peer.on('open', id => {
+    if (isHost) {
+      location.hash = id;
+      updateMpStatus('Ждём друга...', false);
+      updateMpLink();
+    } else {
+      const conn = peer.connect(hash, { reliable: true });
+      setupConn(conn);
+      updateMpStatus('Подключаемся...', false);
+      updateMpLink();
+    }
+  });
+
+  peer.on('connection', conn => setupConn(conn));
+
+  peer.on('error', err => {
+    console.error('PeerJS error:', err);
+    if (err.type === 'peer-unavailable') {
+      updateMpStatus('Комната не найдена', false);
+    } else {
+      updateMpStatus('Ошибка подключения', false);
+    }
+  });
+}
+
+initMultiplayer();
+render();
+</script>
+</body>
+</html>
